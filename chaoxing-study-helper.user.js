@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         🚀超星学习通｜知到智慧树--网课小助手|三级兜底答题|effortful-lion 版
 // @namespace    effortful-lion
-// @version      0.4.0
+// @version      0.4.1
 // @author       effortful-lion
-// @description  网课小助手，支持超星学习通、知到智慧树等平台：▶️视频自动观看与任务点跳转，视频弹题、章节作业、考试自动答题。答案按免费题库→网页搜索→AI搜索三级兜底获取，无需题库密钥。
+// @description  网课小助手，支持超星学习通（chaoxing.com）、知到智慧树（zhihuishu.com）、各高校 edu.cn 课程站点、宁波市数字图书馆（nbdlib.cn）、邵阳学院（hnsyu.net）、粤港澳大湾区高校在线开放课程联盟（gdhkmooc.com）：▶️视频自动观看与任务点跳转，视频弹题、章节作业、考试自动答题。答案按免费题库→网页搜索→AI搜索三级兜底获取，无需题库密钥。
 // @license      MIT
 // @downloadURL  https://raw.githubusercontent.com/Effortful-lion/chaoxing-study-helper/main/chaoxing-study-helper.user.js
 // @updateURL    https://raw.githubusercontent.com/Effortful-lion/chaoxing-study-helper/main/chaoxing-study-helper.user.js
