@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         🚀超星学习通｜知到智慧树--网课小助手|三级兜底答题|effortful-lion 版
 // @namespace    effortful-lion
-// @version      0.4.1
+// @version      0.5.3
 // @author       effortful-lion
-// @description  网课小助手，支持超星学习通（chaoxing.com）、知到智慧树（zhihuishu.com）、各高校 edu.cn 课程站点、宁波市数字图书馆（nbdlib.cn）、邵阳学院（hnsyu.net）、粤港澳大湾区高校在线开放课程联盟（gdhkmooc.com）：▶️视频自动观看与任务点跳转，视频弹题、章节作业、考试自动答题。答案按免费题库→网页搜索→AI搜索三级兜底获取，无需题库密钥。
+// @description  网课小助手，支持超星学习通（chaoxing.com）、知到智慧树（zhihuishu.com）、各高校 edu.cn 课程站点、宁波市数字图书馆（nbdlib.cn）、邵阳学院（hnsyu.net）、粤港澳大湾区高校在线开放课程联盟（gdhkmooc.com）：▶️视频自动观看与任务点跳转，视频弹题、章节作业、考试自动答题。答案按免费题库→网页搜索→AI搜索三级兜底获取，三级都没结果时随机填写保证写完；作业与考试一律强制提交；自动识别章节里的直播回放任务点（含 zhibo.chaoxing.com 直播回放页）并挂机播放，没有回放则直接跳过。
 // @license      MIT
 // @downloadURL  https://raw.githubusercontent.com/Effortful-lion/chaoxing-study-helper/main/chaoxing-study-helper.user.js
 // @updateURL    https://raw.githubusercontent.com/Effortful-lion/chaoxing-study-helper/main/chaoxing-study-helper.user.js
@@ -1068,6 +1068,54 @@
       return null;
     return answer.values;
   };
+  const FALLBACK_FILL_TEXTS = ["以上都对", "无", "不确定", "正确", "错误"];
+  const pickRandomItem = (list) => list[Math.floor(Math.random() * list.length)];
+  const randomOptionIndexes = (count, multiple) => {
+    if (count <= 0)
+      return [];
+    if (!multiple)
+      return [Math.floor(Math.random() * count)];
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const picked = [];
+      for (let index = 0; index < count; index++) {
+        if (Math.random() < 0.5)
+          picked.push(index);
+      }
+      if (picked.length)
+        return picked;
+    }
+    return [Math.floor(Math.random() * count)];
+  };
+  const getQuestionKind = (question) => {
+    const raw = String((question == null ? void 0 : question.type) ?? "");
+    if (raw === "1" || raw.includes("多选"))
+      return "multi";
+    if (raw === "3" || raw.includes("判断"))
+      return "judge";
+    if (raw === "4" || raw === "6" || raw.includes("简答") || raw.includes("问答") || raw.includes("论述"))
+      return "long";
+    if (raw === "2" || raw.includes("填空"))
+      return "blank";
+    return "single";
+  };
+  const countTextFields = (element) => {
+    if (!element || typeof element.querySelectorAll !== "function")
+      return 0;
+    return Array.from(element.querySelectorAll('textarea, input:not([type]), input[type="text"], input[type="search"], input[type="number"], input[type="tel"], input[type="url"], input[type="email"], [contenteditable="true"]')).filter((field) => !field.matches(':disabled, [readonly], [aria-disabled="true"]')).length;
+  };
+  const buildRandomAnswerValues = (question, fieldCount) => {
+    const kind = getQuestionKind(question);
+    const optionTexts = ((question == null ? void 0 : question.optionsText) || ((question == null ? void 0 : question.searchText) == null ? void 0 : question.searchText.options) || []).map((text) => String(text ?? "").trim()).filter(Boolean);
+    if (kind === "judge")
+      return [Math.random() < 0.5 ? "正确" : "错误"];
+    if ((kind === "single" || kind === "multi") && optionTexts.length) {
+      const indexes = randomOptionIndexes(optionTexts.length, kind === "multi");
+      return indexes.map((index) => optionTexts[index]).filter(Boolean);
+    }
+    const total = Math.max(1, Number.isFinite(fieldCount) && fieldCount > 0 ? fieldCount : countTextFields(question == null ? void 0 : question.element));
+    const pool = optionTexts.length ? optionTexts : FALLBACK_FILL_TEXTS;
+    return Array.from({ length: total }, () => pickRandomItem(pool));
+  };
   function extractRawTextFromElement(element, options = {}) {
     if (!element)
       return "";
@@ -1404,6 +1452,7 @@
             const stillActive = () => current() && options.isEnabled() && state === quiz && !quiz.blocked && findQuiz(document2) === root && questionKey$1(root) === key;
             let selected;
             let answers;
+            let usedFallback = false;
             if (action === "submit") {
               const request = new AbortController();
               activeRequest = request;
@@ -1419,15 +1468,25 @@
               const values = getAnswerValues(response, question);
               const matched = (values == null ? void 0 : values.length) ? matchVideoQuizAnswers(parsed, values, (_b = options.similarityThreshold) == null ? void 0 : _b.call(options)) : null;
               quiz.request = void 0;
-              if (!matched) {
-                quiz.blocked = true;
+              if (matched) {
+                selected = matched;
+                answers = values;
+              } else {
+                const randomIndexes = randomOptionIndexes(inputs.length, parsed.question.type === "1");
+                if (!randomIndexes.length) {
+                  quiz.blocked = true;
+                  question.answerStatus = "error";
+                  question.answer = [((_c = response.error) == null ? void 0 : _c.message) || "三级兜底未返回可用答案，请手动作答"];
+                  options.log(`视频弹题选项无法识别，<a class="log-action-link" href="#" data-log-action="show-answer-tab">点击查看原因</a>`, "warning");
+                  return;
+                }
+                selected = new Set(randomIndexes.map((index) => inputs[index]));
+                answers = randomIndexes.map((index) => parsed.texts[index]);
+                usedFallback = true;
                 question.answerStatus = "error";
-                question.answer = [(values == null ? void 0 : values.length) ? "搜索答案无法完整且唯一地匹配视频选项，请手动作答" : ((_c = response.error) == null ? void 0 : _c.message) || "三级兜底未返回可用答案，请手动作答"];
-                options.log(`视频弹题搜题未完成，<a class="log-action-link" href="#" data-log-action="show-answer-tab">点击查看原因</a>`, "warning");
-                return;
+                question.answer = answers;
+                options.log(`视频弹题三级兜底无答案，已随机选择选项并提交：${answers.join(" / ")}`, "warning");
               }
-              selected = matched;
-              answers = values;
               quiz.attempts = enumerateVideoQuizSelections(
                 inputs.length,
                 parsed.question.type === "1",
@@ -1461,7 +1520,7 @@
               return;
             }
             quiz.question.answer = answers;
-            quiz.question.answerStatus = "success";
+            quiz.question.answerStatus = usedFallback ? "error" : "success";
             const submit = root.querySelector("#videoquiz-submit");
             if (!current() || !options.isEnabled() || findQuiz(document2) !== root || questionKey$1(root) !== key || !usable(submit)) {
               quiz.blocked = true;
@@ -3482,7 +3541,7 @@
                   subscriber.complete();
                 });
               } else {
-                subscriber.next([]);
+                subscriber.next([iframe]);
                 subscriber.complete();
               }
             })
@@ -6877,9 +6936,22 @@
               this.addLog(`答案来源:${((_a = answerData.meta) == null ? void 0 : _a.source) || "免费题库"}${((_a = answerData.meta) == null ? void 0 : _a.engine) ? `（${_a.engine}）` : ""}`, "primary");
               this.correctNum += 1;
             } else {
-              this.addLog(`第${index + 1}道题搜索失败，<a class="log-action-link" href="#" data-log-action="show-answer-tab">点击查看原因</a>`, "danger");
-              question.answerStatus = "error";
-              question.answer = [((_b = answerData.error) == null ? void 0 : _b.message) || "未查询到答案"];
+              const reason = ((_b = answerData.error) == null ? void 0 : _b.message) || "未查询到答案";
+              const fallbackValues = buildRandomAnswerValues(question);
+              if (fallbackValues.length) {
+                question.answer = fallbackValues;
+                question.answerStatus = "error";
+                try {
+                  this.fillQuestion(question);
+                } catch (error) {
+                  console.error(error);
+                }
+                this.addLog(`第${index + 1}道题三级兜底无答案，已随机填写：${fallbackValues.join(" / ")}`, "warning");
+              } else {
+                this.addLog(`第${index + 1}道题搜索失败，<a class="log-action-link" href="#" data-log-action="show-answer-tab">点击查看原因</a>`, "danger");
+                question.answerStatus = "error";
+                question.answer = [reason];
+              }
             }
           }
         } else
@@ -7033,17 +7105,471 @@
       });
     }
   }
+  const LIVE_URL_RE = /zhibo\d*\.chaoxing\.com|\/\/live\.chaoxing\.com|\/ananas\/modules\/live\/|modules\/live\/index\.html|liveReplay|liveplayer|jobId=live-|[?&]isjob=true/i;
+  const frameHostsLive = (element) => {
+    try {
+      const currentDocument = element.contentDocument;
+      if (!currentDocument)
+        return false;
+      return Array.from(currentDocument.querySelectorAll("iframe, frame")).some((frame) => LIVE_URL_RE.test(frame.getAttribute("src") || frame.src || ""));
+    } catch (error) {
+      return false;
+    }
+  };
+  const LIVE_DONE_KEY = "cx_live_done_v1";
+  const LIVE_PENDING_KEY = "cx_live_pending_chapter_v1";
+  const LIVE_ATTEMPT_KEY = "cx_live_attempts_v1";
+  const LIVE_RETURN_KEY = "cx_live_return_url";
+  const decodeLiveBlob = (raw) => {
+    let text = String(raw || "");
+    try {
+      if (/%2F%2F|%3A%2F/i.test(text))
+        text = decodeURIComponent(text);
+    } catch (error) {
+    }
+    return text.replace(/\\u0026/gi, "&").replace(/\\u003d/gi, "=").replace(/\\x26/gi, "&").replace(/\\\//g, "/").replace(/&#38;|&amp;/g, "&");
+  };
+  const extractLiveUrl = (raw) => {
+    const text = decodeLiveBlob(raw);
+    const matched = text.match(/https?:\/\/(?:zhibo\d*|live|zb\d*)\.chaoxing\.com\/[^\s"'<>\\]+/i);
+    return matched ? matched[0].replace(/[),;]+$/, "") : "";
+  };
+  const harvestLiveUrl = () => {
+    let documents = [];
+    try {
+      documents = collectSubmitDocuments(document) || [];
+    } catch (error) {
+      documents = [document];
+    }
+    const attributes = ["src", "data-url", "data-href", "data-src", "onclick", "href", "value"];
+    for (const currentDocument of documents) {
+      if (!currentDocument)
+        continue;
+      const nodes = Array.from(currentDocument.querySelectorAll("iframe, [src], [data-url], [data-href], [data-src], [onclick]"));
+      for (const node of nodes) {
+        for (const attribute of attributes) {
+          const found = extractLiveUrl(node.getAttribute && node.getAttribute(attribute));
+          if (found)
+            return found;
+        }
+      }
+    }
+    for (const currentDocument of documents) {
+      if (!currentDocument)
+        continue;
+      try {
+        const found = extractLiveUrl(currentDocument.documentElement && currentDocument.documentElement.innerHTML);
+        if (found)
+          return found;
+      } catch (error) {
+      }
+    }
+    return "";
+  };
+  const readLiveDoneSet = () => {
+    try {
+      return new Set(JSON.parse(localStorage.getItem(LIVE_DONE_KEY) || "[]"));
+    } catch (error) {
+      return /* @__PURE__ */ new Set();
+    }
+  };
+  const getLiveJobKey = (url = "") => {
+    try {
+      const parsed = new URL(url, location.href);
+      const jobId = parsed.searchParams.get("jobId") || parsed.searchParams.get("knowledgeId") || "";
+      return `${parsed.host}${parsed.pathname}${jobId ? `#${jobId}` : ""}`;
+    } catch (error) {
+      return String(url).slice(0, 160);
+    }
+  };
+  const getChapterLiveKey = () => {
+    try {
+      const chapterId = new URL(location.href).searchParams.get("chapterId") || "";
+      return chapterId ? `chapter:${chapterId}` : "";
+    } catch (error) {
+      return "";
+    }
+  };
+  const isLiveJobDone = (key = "") => Boolean(key) && readLiveDoneSet().has(key);
+  const markLiveJobDone = (...keys) => {
+    try {
+      const set = readLiveDoneSet();
+      keys.filter(Boolean).forEach((key) => set.add(key));
+      localStorage.setItem(LIVE_DONE_KEY, JSON.stringify(Array.from(set).slice(-80)));
+      const attempts = JSON.parse(sessionStorage.getItem(LIVE_ATTEMPT_KEY) || "{}");
+      keys.filter(Boolean).forEach((key) => {
+        delete attempts[key];
+      });
+      sessionStorage.setItem(LIVE_ATTEMPT_KEY, JSON.stringify(attempts));
+    } catch (error) {
+    }
+  };
+  const bumpLiveAttempt = (key = "") => {
+    try {
+      const attempts = JSON.parse(sessionStorage.getItem(LIVE_ATTEMPT_KEY) || "{}");
+      attempts[key] = Number(attempts[key] || 0) + 1;
+      sessionStorage.setItem(LIVE_ATTEMPT_KEY, JSON.stringify(attempts));
+      return attempts[key];
+    } catch (error) {
+      return 1;
+    }
+  };
+  const readLiveHashParams = () => {
+    try {
+      return new URLSearchParams((location.hash || "").replace(/^#/, ""));
+    } catch (error) {
+      return new URLSearchParams();
+    }
+  };
+  const appendLiveHash = (url, pairs) => {
+    const query = Object.entries(pairs).filter(([, value]) => Boolean(value)).map(([key, value]) => `${key}=${encodeURIComponent(value)}`).join("&");
+    if (!query)
+      return url;
+    return `${url}${url.includes("#") ? "&" : "#"}${query}`;
+  };
+  const saveLiveReturnUrl = (url = location.href) => {
+    try {
+      sessionStorage.setItem(LIVE_RETURN_KEY, url);
+      localStorage.setItem(LIVE_RETURN_KEY, JSON.stringify({ url, at: Date.now() }));
+    } catch (error) {
+    }
+  };
+  const readLiveReturnUrl = () => {
+    try {
+      const fromSession = sessionStorage.getItem(LIVE_RETURN_KEY);
+      if (fromSession)
+        return fromSession;
+      const raw = localStorage.getItem(LIVE_RETURN_KEY);
+      if (!raw)
+        return "";
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.url && Date.now() - Number(parsed.at || 0) < 6 * 60 * 60 * 1e3)
+        return parsed.url;
+    } catch (error) {
+    }
+    return "";
+  };
+  const saveLivePendingChapter = () => {
+    const key = getChapterLiveKey();
+    if (!key)
+      return;
+    try {
+      localStorage.setItem(LIVE_PENDING_KEY, JSON.stringify({ key, at: Date.now() }));
+    } catch (error) {
+    }
+  };
+  const readLivePendingChapter = () => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem(LIVE_PENDING_KEY) || "null");
+      if (parsed && parsed.key && Date.now() - Number(parsed.at || 0) < 12 * 60 * 60 * 1e3)
+        return parsed.key;
+    } catch (error) {
+    }
+    return "";
+  };
+  const findLiveJobEntry = () => {
+    let documents = [];
+    try {
+      documents = collectSubmitDocuments(document) || [];
+    } catch (error) {
+      documents = [];
+    }
+    const ordered = documents.filter((item) => item && item !== document).concat(documents.filter((item) => item === document));
+    for (const currentDocument of ordered) {
+      const anchor = Array.from(currentDocument.querySelectorAll("a[href]")).find((element) => LIVE_URL_RE.test(element.getAttribute("href") || element.href || ""));
+      if (anchor)
+        return { url: anchor.href || anchor.getAttribute("href") || "", element: anchor, kind: "link" };
+      const frame = Array.from(currentDocument.querySelectorAll("iframe")).find((element) => {
+        const src = element.getAttribute("src") || element.src || "";
+        return LIVE_URL_RE.test(src) || frameHostsLive(element);
+      });
+      if (frame)
+        return { url: frame.src || frame.getAttribute("src") || "", element: frame, kind: "iframe" };
+      const dataNode = Array.from(currentDocument.querySelectorAll("[data-url], [data-href]")).find((element) => LIVE_URL_RE.test(element.getAttribute("data-url") || element.getAttribute("data-href") || ""));
+      if (dataNode)
+        return { url: dataNode.getAttribute("data-url") || dataNode.getAttribute("data-href") || "", element: dataNode, kind: "data" };
+      const clickEntry = Array.from(currentDocument.querySelectorAll('a, button, [role="button"], [onclick], [class*="ans-job"], [class*="ans-attach"]')).find((element) => {
+        if (!element.isConnected)
+          return false;
+        const text = (element.textContent || "").trim();
+        if (!text || text.length > 40)
+          return false;
+        if (!/直播|回放/.test(text))
+          return false;
+        return Boolean(element.closest('[class*="ans-job"], [class*="ans-attach"], [class*="task-point"], [id*="job"]') || element.hasAttribute("onclick"));
+      });
+      if (clickEntry)
+        return { url: "", element: clickEntry, kind: "click" };
+    }
+    return null;
+  };
+  const captureLiveUrlByClick = (element) => new Promise((resolve) => {
+    const frames = [window];
+    try {
+      document.querySelectorAll("iframe").forEach((frame) => {
+        try {
+          if (frame.contentWindow)
+            frames.push(frame.contentWindow);
+        } catch (error) {
+        }
+      });
+    } catch (error) {
+    }
+    const originals = frames.map((frame) => frame.open);
+    let captured = "";
+    let settled = false;
+    const hook = (url) => {
+      if (url)
+        captured = String(url);
+      return null;
+    };
+    const restore = () => {
+      frames.forEach((frame, index) => {
+        try {
+          frame.open = originals[index];
+        } catch (error) {
+        }
+      });
+    };
+    const finish = (value) => {
+      if (settled)
+        return;
+      settled = true;
+      clearInterval(pollTimer);
+      clearTimeout(deadline);
+      restore();
+      resolve(value || "");
+    };
+    frames.forEach((frame) => {
+      try {
+        frame.open = hook;
+      } catch (error) {
+      }
+    });
+    const startedAt = Date.now();
+    let clicked = false;
+    const pollTimer = setInterval(() => {
+      const extracted = harvestLiveUrl();
+      if (extracted) {
+        finish(extracted);
+        return;
+      }
+      if (!clicked && Date.now() - startedAt > 300) {
+        clicked = true;
+        const clickTargets = [];
+        try {
+          const inner = element.querySelector && element.querySelector("a, button, [onclick], [role=button]");
+          if (inner)
+            clickTargets.push(inner);
+          clickTargets.push(element);
+          let parent = element.parentElement;
+          for (let depth = 0; parent && depth < 3; depth += 1) {
+            clickTargets.push(parent);
+            parent = parent.parentElement;
+          }
+        } catch (error) {
+        }
+        for (const target of clickTargets) {
+          try {
+            if (!target || !target.isConnected)
+              continue;
+            target.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, view: window }));
+            target.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, view: window }));
+            target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+            if (typeof target.click === "function")
+              target.click();
+          } catch (error) {
+          }
+        }
+      }
+      if (Date.now() - startedAt > 20e3)
+        finish(captured);
+    }, 400);
+    const deadline = setTimeout(() => {
+      finish(captured);
+    }, 22e3);
+  });
   const useCxChapterLogic = () => {
     const logStore = useLogStore();
     const questionStore = useQuestionStore();
+    const resolveLiveUrl = (raw) => {
+      if (!raw)
+        return "";
+      try {
+        return new URL(raw, location.href).href;
+      } catch (error) {
+        return String(raw);
+      }
+    };
+    const handleLiveJob = async () => {
+      const entry = findLiveJobEntry();
+      if (!entry) {
+        if (!liveMissingLogged) {
+          liveMissingLogged = true;
+          logStore.addLog("未检测到直播回放任务点，跳过直播回放", "primary");
+        }
+        return false;
+      }
+      const chapterKey = getChapterLiveKey();
+      if (chapterKey && isLiveJobDone(chapterKey)) {
+        logStore.addLog("本章节的直播回放此前已处理过，跳过直播回放", "primary");
+        return false;
+      }
+      const entryUrl = resolveLiveUrl(extractLiveUrl(entry.url) || entry.url);
+      if (entryUrl && isLiveJobDone(getLiveJobKey(entryUrl))) {
+        logStore.addLog("该直播回放此前已处理过，跳过直播回放", "primary");
+        markLiveJobDone(chapterKey);
+        return false;
+      }
+      let targetUrl = entryUrl || resolveLiveUrl(harvestLiveUrl());
+      if (entry.kind === "iframe" && entry.element) {
+        logStore.addLog("这是内嵌式直播回放任务点：回放就在本页 iframe 里，脚本会静音并按观看时长自动挂满，播完再继续下一节", "primary");
+        return false;
+      }
+      const elementTarget = entry.element ? String(entry.element.getAttribute && entry.element.getAttribute("target") || entry.element.target || "") : "";
+      const opensNewTab = elementTarget === "_blank" || Boolean(entry.element && entry.element.closest && entry.element.closest('a[target="_blank"]'));
+      if (!targetUrl && opensNewTab) {
+        liveEntryPending = true;
+        saveLivePendingChapter();
+        logStore.addLog("该直播入口会在新标签页打开，正在打开并等待回放播完（播完会自动通知本页）", "warning");
+        try {
+          entry.element.click();
+        } catch (error) {
+        }
+        return true;
+      }
+      logStore.addLog(`检测到直播回放任务点：${targetUrl ? targetUrl.slice(0, 110) : "无直接地址，需点击进入"}`, "primary");
+      if (targetUrl) {
+        const navigatedTimes = bumpLiveAttempt(getLiveJobKey(targetUrl));
+        if (navigatedTimes > 3) {
+          logStore.addLog(`该直播回放本次会话已跳转 ${navigatedTimes - 1} 次仍未能播放，先跳过以免卡死（刷新页面可重置）`, "danger");
+          return false;
+        }
+      }
+      if (!targetUrl) {
+        logStore.addLog("该任务点没有可读地址，正在点击入口并拦截真实回放地址…", "warning");
+        const captured = await captureLiveUrlByClick(entry.element);
+        targetUrl = resolveLiveUrl(extractLiveUrl(captured) || captured);
+        if (!targetUrl) {
+          liveEntryPending = true;
+          logStore.addLog("没有拿到回放地址，先不切章节：如果刚才已经弹出了直播回放页，正在等它播完并通知本页；若没有弹出，请手动点一下这个直播任务点", "danger");
+          dumpLiveDiagnostics();
+          return false;
+        }
+        if (isLiveJobDone(getLiveJobKey(targetUrl))) {
+          logStore.addLog("该直播回放此前已处理过，跳过直播回放", "primary");
+          markLiveJobDone(chapterKey);
+          return false;
+        }
+      }
+      saveLiveReturnUrl(location.href);
+      saveLivePendingChapter();
+      const targetWithReturn = appendLiveHash(targetUrl, {
+        cxret: location.href,
+        cxjob: getLiveJobKey(targetUrl),
+        cxchap: chapterKey
+      });
+      logStore.addLog("正在打开直播回放页，播放完成后会自动返回本章节", "success");
+      logStore.addLog(`回放地址：${targetUrl.slice(0, 130)}`, "primary");
+      await sleep(1);
+      location.href = targetWithReturn;
+      return true;
+    };
+    const dumpLiveDiagnostics = () => {
+      const report = (label, text) => {
+        const value = String(text || "");
+        if (!value)
+          return;
+        logStore.addLog(`${label}（共 ${value.length} 字）`, "warning");
+        for (let index = 0; index < Math.min(value.length, 3000); index += 300)
+          logStore.addLog(`诊断片段${index / 300 + 1}：${value.slice(index, index + 300)}`, "warning");
+      };
+      try {
+        for (const currentDocument of collectSubmitDocuments(document)) {
+          if (!currentDocument)
+            continue;
+          for (const frame of Array.from(currentDocument.querySelectorAll("iframe"))) {
+            const src = frame.getAttribute("src") || frame.src || "";
+            if (/^javascript:/i.test(src) && /live|zhibo|isjob|replay/i.test(src))
+              report("直播壳 iframe 完整 src", src);
+            try {
+              const innerFrame = frame.contentDocument && frame.contentDocument.querySelector("iframe[src]");
+              if (innerFrame)
+                report("直播壳内层 iframe 地址", innerFrame.getAttribute("src") || innerFrame.src || "");
+            } catch (error) {
+            }
+          }
+        }
+      } catch (error) {
+      }
+    };
+    const onLiveDoneMessage = (event) => {
+      const data = event && event.data;
+      if (!data || typeof data !== "object")
+        return;
+      if (!/\.?chaoxing\.com$/i.test(String(event.origin || "").replace(/^https?:\/\//, "")))
+        return;
+      if (data.type === "cx-live-abort") {
+        liveEntryPending = false;
+        logStore.addLog("回放页没能完成观看（时长不足），本任务点不算完成，稍后可重试或手动播放", "warning");
+        return;
+      }
+      if (data.type !== "cx-live-done")
+        return;
+      const jobKey = String(data.jobKey || "");
+      const chapterKey = String(data.chapterKey || "");
+      const liveUrl = String(data.url || "");
+      const playedMs = Number(data.playedMs);
+      markLiveJobDone(jobKey || (liveUrl ? getLiveJobKey(liveUrl) : ""), chapterKey, getChapterLiveKey());
+      liveEntryPending = false;
+      if (Number.isFinite(playedMs) && playedMs > 0)
+        logStore.addLog(`收到回放页完成通知，实际观看计时 ${Math.round(playedMs / 6e4)} 分钟`, "success");
+      else
+        logStore.addLog("收到直播回放页的完成通知", "success");
+      logStore.addLog("平台每 5 分钟结算一次观看时长，任务点若暂未打勾，等结算后刷新本页确认", "primary");
+    };
     const init = () => {
+      window.addEventListener("message", onLiveDoneMessage);
+      vue.onBeforeUnmount(() => {
+        window.removeEventListener("message", onLiveDoneMessage);
+      });
       const currentUrl = window.location.href;
       if (!currentUrl.includes("&mooc2=1")) {
         window.location.href = currentUrl + "&mooc2=1";
       }
+      const incomingDone = readLiveHashParams().get("cxdone");
+      if (incomingDone) {
+        markLiveJobDone(incomingDone, readLiveHashParams().get("cxchap") || getChapterLiveKey());
+        logStore.addLog("上一个直播回放任务点已播放完毕，已记录，继续本章其他任务点", "success");
+        try {
+          history.replaceState(null, "", location.href.split("#")[0]);
+        } catch (error) {
+        }
+      }
       questionStore.clearQuestion();
       logStore.addLog(`检测到用户进入到章节学习页面`, "primary");
       logStore.addLog(`正在解析任务点，请稍等5-10秒（如果长时间没有反应，请刷新页面）`, "warning");
+      let liveProbeTimes = 0;
+      const probeLiveJob = async () => {
+        if (disposed)
+          return;
+        liveProbeTimes += 1;
+        const navigating = await handleLiveJob();
+        if (disposed || navigating)
+          return;
+        if (liveProbeTimes < 3) {
+          setTimeout(() => {
+            void probeLiveJob();
+          }, 8e3);
+          return;
+        }
+        const unusualIframes = collectSubmitDocuments(document).flatMap((currentDocument) => Array.from(currentDocument.querySelectorAll("iframe")).map((element) => element.src || "")).filter((src) => src && !/mooc1\.chaoxing\.com|mooc2\.chaoxing\.com|mooc2-ans\.chaoxing\.com/i.test(src));
+        if (unusualIframes.length)
+          logStore.addLog(`本页特殊 iframe：${unusualIframes.map((src) => src.slice(0, 90)).join("；")}`, "primary");
+      };
+      setTimeout(() => {
+        void probeLiveJob();
+      }, 5e3);
     };
     const configStore = useConfigStore();
     const HOME_TAB_NAME = "0";
@@ -7055,6 +7581,8 @@
     let chapterController = new AbortController();
     let currentWatchIframeTaskId = 0;
     let disposed = false;
+    let liveMissingLogged = false;
+    let liveEntryPending = false;
     const isFinishedTask = (iframe) => {
       var _a;
       let element = iframe;
@@ -7117,6 +7645,35 @@
           complete: async () => {
             var _a;
             if (thisTaskId === currentWatchIframeTaskId && context.isCurrent()) {
+              const pendingLive = findPendingLiveTask();
+              if (pendingLive) {
+                logStore.addLog("直播回放任务点还未完成，先不切章节，继续等待回放播放", "warning");
+                const liveStartedAt = Date.now();
+                let warnedAt = liveStartedAt;
+                while (thisTaskId === currentWatchIframeTaskId && context.isCurrent() && !isFinishedTask(pendingLive) && !isLiveJobDone(getLiveJobKey(srcOfFrame(pendingLive))) && Date.now() - liveStartedAt < 3 * 60 * 60 * 1e3) {
+                  if (Date.now() - warnedAt > 5 * 60 * 1e3) {
+                    warnedAt = Date.now();
+                    logStore.addLog(`直播回放仍未完成（已等待${Math.round((Date.now() - liveStartedAt) / 6e4)}分钟），如播放器未自动播放请手动点一下播放`, "warning");
+                  }
+                  await sleep(3);
+                }
+                if (!context.isCurrent())
+                  return;
+              }
+              if (liveEntryPending && !isLiveJobDone(getChapterLiveKey())) {
+                logStore.addLog("直播回放任务点还没处理完，先不切章节：请手动点开那个直播任务点，脚本会在回放页接管播放，播完自动回到本章", "warning");
+                const livePendingStart = Date.now();
+                let livePendingWarn = livePendingStart;
+                while (thisTaskId === currentWatchIframeTaskId && context.isCurrent() && liveEntryPending && !isLiveJobDone(getChapterLiveKey()) && Date.now() - livePendingStart < 30 * 60 * 1e3) {
+                  if (Date.now() - livePendingWarn > 5 * 60 * 1e3) {
+                    livePendingWarn = Date.now();
+                    logStore.addLog(`仍在等待直播回放任务点（已等待${Math.round((Date.now() - livePendingStart) / 6e4)}分钟）`, "warning");
+                  }
+                  await sleep(3);
+                }
+                if (!context.isCurrent())
+                  return;
+              }
               logStore.addLog(`本页任务点已全部完成，正前往下一章节`, "success");
               if (configStore.platformParams.cx.parts[0].params[1].value) {
                 const nextBtn = documentElement.querySelector("#prevNextFocusNext");
@@ -7337,28 +7894,67 @@
         return;
       iframeWindow.alert = () => {
       };
-      if (configStore.platformParams.cx.parts[0].params[0].value) {
-        logStore.addLog("自动提交已开启，尝试提交", "primary");
-        if (correctRate < Number(configStore.otherParams.params[1].value)) {
-          logStore.addLog(`正确率小于${configStore.otherParams.params[1].value}%，暂存`, "danger");
-          await iframeWindow.noSubmit();
-        } else {
-          logStore.addLog(`正确率大于${configStore.otherParams.params[1].value}%，提交`, "success");
-          await iframeWindow.btnBlueSubmit();
-          if (!context.isCurrent())
-            return;
-          await sleep(configStore.otherParams.params[0].value / 2);
-          if (!context.isCurrent())
-            return;
-          await iframeWindow.submitCheckTimes();
-          if (!context.isCurrent())
-            return;
-          logStore.addLog("提交成功", "success");
-        }
-      } else {
-        logStore.addLog("未开启自动提交，暂存", "primary");
-        await iframeWindow.noSubmit();
+      let incompletePrompted = false;
+      try {
+        iframeWindow.confirm = (message) => {
+          const promptText = String(message == null ? "" : message);
+          if (INCOMPLETE_PROMPT.test(promptText)) {
+            incompletePrompted = true;
+            logStore.addLog("页面提示「" + promptText.replace(/\s+/g, "") + "」，已拦下本次提交", "warning");
+            return false;
+          }
+          return true;
+        };
+      } catch (error) {
       }
+      const threshold = Number(configStore.otherParams.params[1].value);
+      const rateText = Number.isFinite(correctRate) ? `${Math.round(correctRate)}%` : "未知";
+      logStore.addLog(`作业题目已处理完成，正确率${rateText}，开始强制提交`, "primary");
+      if (!configStore.platformParams.cx.parts[0].params[0].value)
+        logStore.addLog("自动提交开关已关闭，按强制提交策略仍然提交", "warning");
+      if (Number.isFinite(threshold) && Number.isFinite(correctRate) && correctRate < threshold)
+        logStore.addLog(`正确率低于${threshold}%，为保证作业写完仍执行提交`, "warning");
+      const paperLog = (message, type) => logStore.addLog(message, type);
+      let paperGuard = await ensurePaperComplete([iframeDocument], paperLog, { interval: 800, waitRounds: 20 });
+      if (!paperGuard.ok) {
+        logStore.addLog("作业未写满，本次不提交该作业", "danger");
+        return;
+      }
+      if (typeof iframeWindow.btnBlueSubmit === "function") {
+        await iframeWindow.btnBlueSubmit();
+      } else {
+        clickControlInDocuments([iframeDocument], /^(提\s*交|提交作业)$/, 8);
+      }
+      if (incompletePrompted) {
+        incompletePrompted = false;
+        logStore.addLog("提交被拦下，正在补答剩余题目后再次提交", "warning");
+        paperGuard = await ensurePaperComplete([iframeDocument], paperLog, { interval: 800, waitRounds: 20 });
+        if (!paperGuard.ok) {
+          logStore.addLog("仍有题目未能答上，已放弃本次提交，请手动处理", "danger");
+          return;
+        }
+        if (typeof iframeWindow.btnBlueSubmit === "function")
+          await iframeWindow.btnBlueSubmit();
+        else
+          clickControlInDocuments([iframeDocument], /^(提\s*交|提交作业)$/, 8);
+      }
+      if (!context.isCurrent())
+        return;
+      await sleep(configStore.otherParams.params[0].value / 2);
+      if (!context.isCurrent())
+        return;
+      if (typeof iframeWindow.submitCheckTimes === "function")
+        await iframeWindow.submitCheckTimes();
+      if (!context.isCurrent())
+        return;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        const confirmed = clickDialogConfirm([iframeDocument]);
+        if (!confirmed)
+          break;
+        logStore.addLog(`已确认提交弹窗「${confirmed}」`, "primary");
+        await sleep(1);
+      }
+      logStore.addLog("提交已触发", "success");
       if (context.isCurrent())
         logStore.addLog("作业已完成", "success");
     };
@@ -7427,12 +8023,347 @@
         check();
       });
     };
+    const LIVE_SRC_PATTERNS = [
+      /\/ananas\/modules\/live\//i,
+      /modules\/live\/index\.html/i,
+      /zhibo\.chaoxing\.com/i,
+      /zhibo\d*\.chaoxing\.com/i,
+      /[?&]isjob=true/i,
+      /jobId=live-/i,
+      /liveReplay/i,
+      /liveReplayPage/i,
+      /\/live\//i,
+      /\/live\?/i,
+      /liveplayer/i,
+      /live\.chaoxing\.com/i,
+      /zb\d*\.chaoxing\.com/i,
+      /\/replay\//i,
+      /replayPage/i
+    ];
+    const LIVE_START_TEXTS = /^(播放|立即播放|开始播放|开始观看|进入回放|观看回放|继续播放|继续观看|立即观看|进入直播间)$/;
+    const LIVE_DONE_TEXTS = /回放已看完|已观看完毕|观看完成|学习完成|已完成学习|回放播放完成|任务点已完成/;
+    const isLiveSource = (src = "") => LIVE_SRC_PATTERNS.some((pattern) => pattern.test(String(src)));
+    const srcOfFrame = (frame) => {
+      try {
+        return frame.getAttribute("src") || frame.src || "";
+      } catch (error) {
+        return "";
+      }
+    };
+    const iframeHasEmbeddedLive = (iframe) => {
+      try {
+        const currentDocument = iframe.contentDocument;
+        if (!currentDocument)
+          return false;
+        return Array.from(currentDocument.querySelectorAll("iframe, frame")).some((frame) => isLiveSource(srcOfFrame(frame)));
+      } catch (error) {
+        return false;
+      }
+    };
+    const taskTextNear = (iframe) => {
+      let node = iframe.parentElement;
+      for (let depth = 0; node && depth < 3; depth += 1) {
+        const className = typeof node.className === "string" ? node.className : "";
+        if (/ans-|taskpoint|task-point/i.test(className)) {
+          const text = (node.textContent || "").replace(/\s+/g, "");
+          if (text && text.length <= 120)
+            return text;
+        }
+        node = node.parentElement;
+      }
+      return "";
+    };
+    const isLiveReplayTask = (iframe, src) => isLiveSource(src) || iframeHasEmbeddedLive(iframe) || /直播回放|直播|回放/.test(taskTextNear(iframe));
+    const findPendingLiveTask = () => {
+      for (const currentDocument of collectSubmitDocuments(document)) {
+        if (!currentDocument)
+          continue;
+        const found = Array.from(currentDocument.querySelectorAll("iframe")).find((element) => {
+          const src = element.getAttribute("src") || element.src || "";
+          return isLiveReplayTask(element, src) && !isFinishedTask(element) && !isLiveJobDone(getLiveJobKey(src));
+        });
+        if (found)
+          return found;
+      }
+      return null;
+    };
+    const detectLiveReplayTask = () => {
+      for (const currentDocument of collectSubmitDocuments(document)) {
+        if (!currentDocument)
+          continue;
+        const found = Array.from(currentDocument.querySelectorAll("iframe")).find((element) => isLiveReplayTask(element, element.getAttribute("src") || element.src || ""));
+        if (found)
+          return found;
+      }
+      return null;
+    };
+    const processLive = async (iframe, iframeDocument, iframeWindow, context) => {
+      if (!context.isCurrent())
+        return;
+      configStore.menuIndex = HOME_TAB_NAME;
+      logStore.addLog("发现直播回放任务点，开始自动播放回放", "warning");
+      const startedAt = Date.now();
+      const MAX_LIVE_MS = 4 * 60 * 60 * 1e3;
+      const NO_PLAYER_LIMIT_MS = 3 * 60 * 1e3;
+      const CLICKED_WAIT_MS = 45 * 60 * 1e3;
+      const REPORT_INTERVAL_MS = 30 * 1e3;
+      const LIVE_PLAY_RATE = 1;
+      const LIVE_TARGET_RATIO = 0.9;
+      let lastReport = Date.now();
+      let lastTime = -1;
+      let manualLogged = false;
+      let clickedOnce = false;
+      let lastClickAt = 0;
+      let wallPlayedMs = 0;
+      let lastTickAt = Date.now();
+      let hiddenWarned = false;
+      let lastSettleLog = 0;
+      const fmtMin = (ms) => {
+        const total = Math.max(0, Math.round(ms / 6e4));
+        if (total < 60)
+          return total + " 分钟";
+        return Math.floor(total / 60) + " 小时 " + total % 60 + " 分钟";
+      };
+      const documentsOf = () => collectSubmitDocuments(iframeDocument);
+      const pageText = () => (iframeDocument.body && iframeDocument.body.innerText) || "";
+      const findEmbeddedPlayerFrame = () => {
+        for (const currentDocument of documentsOf()) {
+          if (!currentDocument)
+            continue;
+          const found = Array.from(currentDocument.querySelectorAll("iframe")).find((frame) => {
+            const src = srcOfFrame(frame);
+            if (!/zhibo\d*\.chaoxing\.com|\/\/live\.chaoxing\.com|liveplayer|isjob=true/i.test(src))
+              return false;
+            try {
+              return !frame.contentDocument;
+            } catch (error) {
+              return true;
+            }
+          });
+          if (found)
+            return found;
+        }
+        return null;
+      };
+      const waitEmbeddedPlayer = async () => {
+        logStore.addLog("回放播放器在内嵌直播页里（跨域），已交由内嵌页自动播放，本页等待任务点完成", "warning");
+        const subStarted = Date.now();
+        let lastHeartbeat = subStarted;
+        let doneMarkAt = 0;
+        while (context.isCurrent()) {
+          if (isFinishedTask(iframe) || isDoneByText()) {
+            logStore.addLog("直播回放任务点已完成", "success");
+            return;
+          }
+          if (isLiveJobDone(getLiveJobKey(srcOfFrame(iframe))) && !doneMarkAt)
+            doneMarkAt = Date.now();
+          if (doneMarkAt && Date.now() - doneMarkAt > 60e3) {
+            logStore.addLog("内嵌回放已播完，但任务点状态未刷新，请刷新页面确认该任务点是否已完成", "warning");
+            return;
+          }
+          if (Date.now() - subStarted > MAX_LIVE_MS) {
+            logStore.addLog("直播回放等待超过3小时，请手动确认该任务点", "danger");
+            return;
+          }
+          if (Date.now() - lastHeartbeat > 10 * 60 * 1e3) {
+            lastHeartbeat = Date.now();
+            logStore.addLog(`内嵌回放等待中（已等待${Math.round((Date.now() - subStarted) / 6e4)}分钟）`, "primary");
+          }
+          await sleep(3);
+        }
+      };
+      const isDoneByText = () => LIVE_DONE_TEXTS.test(pageText());
+      const findPlayer = () => {
+        for (const currentDocument of documentsOf()) {
+          if (!currentDocument)
+            continue;
+          const elements = Array.from(currentDocument.querySelectorAll("video, audio"));
+          const found = elements.find((element) => element.isConnected && (element.currentSrc || element.src || element.readyState > 0));
+          if (found)
+            return found;
+        }
+        return null;
+      };
+      const clickStart = () => {
+        for (const currentDocument of documentsOf()) {
+          if (!currentDocument)
+            continue;
+          const control = findControlByText(currentDocument, LIVE_START_TEXTS, 8);
+          if (!control)
+            continue;
+          const text = textOfControl(control);
+          control.click();
+          return text;
+        }
+        return "";
+      };
+      while (context.isCurrent()) {
+        if (isFinishedTask(iframe) || isDoneByText()) {
+          logStore.addLog("直播回放任务点已完成", "success");
+          return;
+        }
+        if (Date.now() - startedAt > MAX_LIVE_MS) {
+          logStore.addLog("直播回放处理超过3小时，已跳过该任务点", "danger");
+          return;
+        }
+        const media = findPlayer();
+        if (!media) {
+          if (findEmbeddedPlayerFrame()) {
+            await waitEmbeddedPlayer();
+            return;
+          }
+          const now = Date.now();
+          if (now - lastClickAt > 10e3) {
+            const clicked = clickStart();
+            if (clicked) {
+              clickedOnce = true;
+              lastClickAt = now;
+              logStore.addLog(`已点击「${clicked}」，正在等待回放加载`, "primary");
+            }
+          }
+          const waitLimit = clickedOnce ? CLICKED_WAIT_MS : NO_PLAYER_LIMIT_MS;
+          if (now - startedAt > waitLimit) {
+            logStore.addLog("该任务点里没找到可直接控制的播放器（可能是 canvas/加密播放器），请手动点一下播放按钮；脚本会继续等待任务点完成，不会跳过", "warning");
+            await waitEmbeddedPlayer();
+            return;
+          }
+          await sleep(2);
+          continue;
+        }
+        try {
+          media.muted = true;
+          if (Math.abs(media.playbackRate - LIVE_PLAY_RATE) > 0.01)
+            media.playbackRate = LIVE_PLAY_RATE;
+          if (media.paused && !media.ended)
+            await media.play();
+        } catch (error) {
+          if (!context.isCurrent())
+            return;
+          if (!manualLogged) {
+            manualLogged = true;
+            logStore.addLog("直播回放自动播放被浏览器拦截，请手动点击播放按钮，脚本会继续等待", "warning");
+          }
+        }
+        const nowTick = Date.now();
+        const tickDelta = Math.min(nowTick - lastTickAt, 5e3);
+        lastTickAt = nowTick;
+        const isForeground = document.visibilityState !== "hidden";
+        if (isForeground && !media.paused && !media.ended)
+          wallPlayedMs += tickDelta;
+        if (!isForeground && !hiddenWarned) {
+          hiddenWarned = true;
+          logStore.addLog("页面被切走或最小化，平台此时不计时，请保持本页在前台", "warning");
+        } else if (isForeground && hiddenWarned) {
+          hiddenWarned = false;
+          logStore.addLog("页面已回到前台，继续计时", "primary");
+        }
+        const rawDuration = Number(media.duration);
+        const hasDuration = Number.isFinite(rawDuration) && rawDuration > 0;
+        const needMs = hasDuration ? rawDuration * 1e3 * LIVE_TARGET_RATIO : Number.POSITIVE_INFINITY;
+        const doneByTime = wallPlayedMs >= needMs;
+        const reachedEnd = media.ended || hasDuration && media.currentTime >= rawDuration - 1;
+        if (Math.abs(media.currentTime - lastTime) > 0.5)
+          lastTime = media.currentTime;
+        if (doneByTime && reachedEnd) {
+          logStore.addLog("观看时长达标（" + fmtMin(wallPlayedMs) + "），等待任务点打勾", "success");
+          const endWaitStart = Date.now();
+          let endHeartbeat = endWaitStart;
+          while (context.isCurrent() && Date.now() - endWaitStart < 12 * 60 * 1e3) {
+            if (isFinishedTask(iframe) || isDoneByText()) {
+              logStore.addLog("直播回放任务点已完成", "success");
+              return;
+            }
+            if (Date.now() - endHeartbeat > 60e3) {
+              endHeartbeat = Date.now();
+              logStore.addLog("已达标，正在等任务点打勾（已等待" + Math.round((Date.now() - endWaitStart) / 6e4) + "分钟）", "primary");
+            }
+            await sleep(3);
+          }
+          markLiveJobDone(getLiveJobKey(srcOfFrame(iframe)), getChapterLiveKey());
+          logStore.addLog("观看时长达标但超过12分钟仍未打勾：已记录完成，请刷新页面确认该任务点", "warning");
+          return;
+        }
+        if (hasDuration && !doneByTime && reachedEnd) {
+          try {
+            media.loop = true;
+            media.currentTime = Math.max(0, rawDuration - Math.max(20, rawDuration * 0.08));
+            await media.play();
+          } catch (error) {
+          }
+          if (nowTick - lastSettleLog > 12e4) {
+            lastSettleLog = nowTick;
+            logStore.addLog("画面已到结尾，但平台按观看时长记账，还差 " + fmtMin(needMs - wallPlayedMs) + "，继续播放", "warning");
+          }
+        }
+        if (nowTick - lastReport >= REPORT_INTERVAL_MS) {
+          lastReport = nowTick;
+          if (hasDuration) {
+            const percent = Math.min(100, Math.max(0, Math.round(media.currentTime / rawDuration * 100)));
+            logStore.addLog("直播回放播放中：" + percent + "% · 已计时 " + fmtMin(wallPlayedMs) + " / 需 " + fmtMin(needMs), "primary");
+          } else {
+            logStore.addLog("直播回放播放中 · 已计时 " + fmtMin(wallPlayedMs) + "（总时长未知，以任务点打勾为准）", "primary");
+          }
+        }
+        await sleep(2);
+      }
+    };
+    const waitLiveTaskFinished = async (iframe, context) => {
+      logStore.addLog("发现跨域直播回放任务点（zhibo），已由回放页内的脚本负责自动播放，正在等待完成", "warning");
+      const startedAt = Date.now();
+      const MAX_WAIT_MS = 3 * 60 * 60 * 1e3;
+      let lastLog = startedAt;
+      let escalated = false;
+      while (context.isCurrent()) {
+        if (isFinishedTask(iframe)) {
+          logStore.addLog("直播回放任务点已完成", "success");
+          return;
+        }
+        if (isLiveJobDone(getLiveJobKey(iframe.getAttribute("src") || iframe.src || ""))) {
+          logStore.addLog("该直播回放已播放完毕，继续后续任务点", "success");
+          return;
+        }
+        if (Date.now() - startedAt > MAX_WAIT_MS) {
+          logStore.addLog("直播回放等待超过3小时，已跳过该任务点", "danger");
+          return;
+        }
+        const waited = Date.now() - startedAt;
+        if (waited > 90e3 && waited < 95e3)
+          logStore.addLog("回放页若未自动播放，请点一下该任务点里的播放按钮，脚本会继续等待任务点完成", "warning");
+        if (!escalated && waited > 180e3) {
+          escalated = true;
+          const liveSrc = iframe.getAttribute("src") || iframe.src || "";
+          const extractedLive = extractLiveUrl(liveSrc) || (/^https?:/i.test(liveSrc) ? liveSrc : "");
+          const liveJobKey = getLiveJobKey(extractedLive || liveSrc);
+          const liveAttempt = bumpLiveAttempt(liveJobKey);
+          if (liveAttempt <= 3 && window.top === window.self && extractedLive) {
+            saveLiveReturnUrl(location.href);
+            saveLivePendingChapter();
+            const liveTarget = appendLiveHash(new URL(extractedLive, location.href).href, {
+              cxret: location.href,
+              cxjob: liveJobKey,
+              cxchap: getChapterLiveKey()
+            });
+            logStore.addLog("内嵌回放 3 分钟仍未完成，改为整页打开回放页自动播放，播完自动回到本章节", "warning");
+            location.href = liveTarget;
+            return;
+          }
+        }
+        if (Date.now() - lastLog > 10 * 60 * 1e3) {
+          lastLog = Date.now();
+          logStore.addLog("直播回放仍在播放中，继续等待任务点完成", "primary");
+        }
+        await sleep(3);
+      }
+    };
     const processIframeBody = async (iframe, iframeSrc, iframeDocument, iframeWindow, context) => {
       var _a, _b;
       if (!context.isCurrent())
         return;
-      if (iframeSrc.includes("javascript:"))
+      if (iframeSrc.includes("javascript:")) {
+        if (iframeHasEmbeddedLive(iframe))
+          return processLive(iframe, iframeDocument, iframeWindow, context);
         return Promise.resolve();
+      }
       if (isFinishedTask(iframe)) {
         configStore.menuIndex = iframeSrc.includes("api/work") ? ANSWER_TAB_NAME2 : HOME_TAB_NAME;
         if (iframeSrc.includes("video") || iframeSrc.includes("audio")) {
@@ -7446,6 +8377,9 @@
         if (configStore.platformParams.cx.parts[0].params[2].value) {
           logStore.addLog("只答题，不做其他已开启，可在设置里调整", "primary");
         } else {
+          if (isLiveReplayTask(iframe, iframeSrc)) {
+            return processLive(iframe, iframeDocument, iframeWindow, context);
+          }
           const ansJobIcon = (_b = iframe.parentElement) == null ? void 0 : _b.querySelector(".ans-job-icon");
           if (ansJobIcon) {
             configStore.menuIndex = HOME_TAB_NAME;
@@ -7464,10 +8398,34 @@
       return Promise.resolve();
     };
     const processIframe = async (iframe, context) => {
-      if (iframe.src.includes("javascript:"))
+      const rawSrc = srcOfFrame(iframe);
+      if (/^javascript:/i.test(rawSrc) || String(iframe.src || "").includes("javascript:")) {
+        if (!iframeHasEmbeddedLive(iframe)) {
+          let waited = 0;
+          while (waited < 12 && context.isCurrent() && iframe.isConnected && !iframeHasEmbeddedLive(iframe)) {
+            await sleep(0.5);
+            waited += 0.5;
+          }
+          if (!iframeHasEmbeddedLive(iframe)) {
+            if (/直播|回放/.test(taskTextNear(iframe)))
+              return waitLiveTaskFinished(iframe, context);
+            return Promise.resolve();
+          }
+        }
+        await waitIframeLoad(iframe, context);
+        if (!context.isCurrent() || !iframe.isConnected)
+          return;
+        const shellDocument = iframe.contentDocument;
+        const shellWindow = iframe.contentWindow;
+        if (!shellDocument || !shellWindow)
+          return waitLiveTaskFinished(iframe, context);
+        return runIframeDocumentTask(shellDocument, () => processLive(iframe, shellDocument, shellWindow, context));
+      }
+      if (!iframe.contentDocument || !iframe.contentWindow) {
+        if (isLiveReplayTask(iframe, iframe.src))
+          return waitLiveTaskFinished(iframe, context);
         return Promise.resolve();
-      if (!iframe.contentDocument || !iframe.contentWindow)
-        return Promise.resolve();
+      }
       await waitIframeLoad(iframe, context);
       if (!context.isCurrent() || !iframe.isConnected)
         return;
@@ -7509,8 +8467,318 @@
     logStore.addLog(`进入新版作业页面，开始准备答题`, "primary");
     logStore.addLog(`正在解析题目, 请等待5s`, "warning");
     await new CxQuestionHandler("zy").init();
+    await sleep(1);
+    logStore.addLog("作业题目已处理完成，开始自动提交", "primary");
+    const submitted = await autoSubmitPaper({
+      documents: () => collectSubmitDocuments(document),
+      log: (message, type) => logStore.addLog(message, type),
+      isDone: () => /已提交|提交成功|已完成|待批阅/.test((document.body && document.body.innerText) || ""),
+      tries: 10
+    });
+    logStore.addLog(submitted ? "作业已提交" : "未检测到提交结果，请手动确认提交", submitted ? "success" : "warning");
   };
   const NEXT_STEP_TEXT = "下一步";
+  const elementVisible = (element) => {
+    if (!element || !element.isConnected)
+      return false;
+    const view = element.ownerDocument.defaultView;
+    if (!view)
+      return false;
+    for (let node = element; node; node = node.parentElement) {
+      const style = view.getComputedStyle(node);
+      if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")
+        return false;
+    }
+    return element.getClientRects().length > 0;
+  };
+  const textOfControl = (element) => (element.textContent || element.value || element.getAttribute("aria-label") || "").replace(/\s+/g, "");
+  const findControlByText = (root, pattern, limit = 10) => {
+    if (!root || typeof root.querySelectorAll !== "function")
+      return null;
+    const candidates = Array.from(root.querySelectorAll('a, button, input[type="button"], input[type="submit"], [role="button"], .layui-layer-btn a, .el-button, .el-message-box__btns button, .dialog button, .btn, [class*="submit"], [class*="Submit"]'));
+    return candidates.find((element) => {
+      const text = textOfControl(element);
+      return !!text && text.length <= limit && pattern.test(text) && elementVisible(element) && !element.matches(':disabled, [disabled], .disabled, .is-disabled, [aria-disabled="true"]');
+    }) || null;
+  };
+  const clickControlInDocuments = (documents, pattern, limit = 10) => {
+    for (const currentDocument of documents) {
+      if (!currentDocument)
+        continue;
+      const control = findControlByText(currentDocument, pattern, limit);
+      if (!control)
+        continue;
+      const text = textOfControl(control);
+      control.click();
+      return text;
+    }
+    return "";
+  };
+  const collectSubmitDocuments = (rootDocument = document) => {
+    const documents = [];
+    const visit = (currentDocument) => {
+      if (!currentDocument || documents.includes(currentDocument))
+        return;
+      documents.push(currentDocument);
+      try {
+        currentDocument.querySelectorAll("iframe").forEach((frame) => {
+          try {
+            visit(frame.contentDocument);
+          } catch (error) {
+          }
+        });
+      } catch (error) {
+      }
+    };
+    visit(rootDocument);
+    return documents;
+  };
+  const SUBMIT_TEXTS = /^(提交|交卷|提交试卷|提交作业|提交答案|确认提交|完成考试)$/;
+  const CONFIRM_TEXTS = /^(确定|确认|确定提交|确认提交|继续提交|确定交卷)$/;
+  const DIALOG_SELECTORS = '.layui-layer, .layui-layer-btn, .el-message-box, .el-dialog, .dialog, [role="dialog"], [role="alertdialog"], .ant-modal, .modal, .popup, .confirm-box, .maskBox';
+  const clickDialogConfirm = (documents) => {
+    for (const currentDocument of documents) {
+      if (!currentDocument)
+        continue;
+      const dialogs = Array.from(currentDocument.querySelectorAll(DIALOG_SELECTORS)).filter(elementVisible);
+      for (const dialog of dialogs) {
+        const control = findControlByText(dialog, CONFIRM_TEXTS, 8);
+        if (!control)
+          continue;
+        const text = textOfControl(control);
+        control.click();
+        return text;
+      }
+    }
+    return "";
+  };
+  const QUESTION_ROOT_SELECTOR = ".questionLi, .TiMu, .examPaper_subject";
+  const OPTION_ROW_SELECTORS = [".answerBg", ".subject_node .nodeLab", ".label", '[class*="before-after"]'];
+  const BLANK_FILL_TEXT = "无";
+  const INCOMPLETE_PROMPT = /未(作答|完成|填写)|还有.{0,6}(道|题)|尚有|缺少.{0,4}(道|题)|请完成所有|不能为空/;
+  const readPaperFields = (root) => Array.from(root.querySelectorAll('textarea, input[type="text"], input:not([type]), [contenteditable="true"]')).filter((field) => field.isConnected && !field.matches(':disabled, [readonly], [aria-disabled="true"]'));
+  const collectQuestionRoots = (documents) => {
+    const roots = [];
+    for (const currentDocument of documents || []) {
+      if (!currentDocument)
+        continue;
+      let found = Array.from(currentDocument.querySelectorAll(QUESTION_ROOT_SELECTOR));
+      if (!found.length)
+        found = Array.from(currentDocument.querySelectorAll('[class*="questionLi"], [class*="examPaper_subject"], [class*="TiMu"]'));
+      for (const node of found) {
+        if (node && node.isConnected && !roots.includes(node))
+          roots.push(node);
+      }
+    }
+    return roots;
+  };
+  const optionRowsOf = (root) => {
+    for (const selector of OPTION_ROW_SELECTORS) {
+      const rows = Array.from(root.querySelectorAll(selector)).filter((row) => row.isConnected && !row.closest('[hidden], [aria-hidden="true"]'));
+      if (rows.length >= 2)
+        return rows;
+    }
+    return [];
+  };
+  const isOptionChosen = (row) => {
+    if (!row)
+      return false;
+    if (row.getAttribute("data-cx-picked") === "1")
+      return true;
+    if (row.matches('.active, .checked, .selected, .is-checked, [aria-checked="true"], .check_answer, .check_answer_dx'))
+      return true;
+    if (row.querySelector(".check_answer, .check_answer_dx"))
+      return true;
+    try {
+      return Boolean(row.querySelector('input:checked'));
+    } catch (error) {
+      return false;
+    }
+  };
+  const isFieldFilled = (field) => {
+    if (!field)
+      return false;
+    const value = typeof field.value === "string" ? field.value : "";
+    if (value.trim())
+      return true;
+    if (field.isContentEditable && (field.textContent || "").trim())
+      return true;
+    return false;
+  };
+  const richTextFilled = (root) => {
+    const containers = Array.from(root.querySelectorAll('.edui-body-container, [class*="edui-body"], .ql-editor'));
+    if (containers.some((container) => (container.innerText || container.textContent || "").trim()))
+      return true;
+    for (const frame of Array.from(root.querySelectorAll("iframe"))) {
+      try {
+        const body = frame.contentDocument && frame.contentDocument.body;
+        if (body && (body.innerText || "").trim())
+          return true;
+      } catch (error) {
+      }
+    }
+    return false;
+  };
+  const inspectQuestion = (root) => {
+    const rows = optionRowsOf(root);
+    if (rows.length >= 2) {
+      const chosen = rows.filter(isOptionChosen);
+      return { kind: "choice", answered: chosen.length > 0, rows };
+    }
+    const fields = readPaperFields(root);
+    if (fields.length || root.querySelector('.edui-body-container, [contenteditable="true"]')) {
+      const answered = fields.some(isFieldFilled) || richTextFilled(root);
+      return { kind: "text", answered, fields };
+    }
+    return { kind: "unknown", answered: true, rows: [], fields: [] };
+  };
+  const scanPaper = (documents) => {
+    const roots = collectQuestionRoots(documents);
+    const blanks = [];
+    let unknown = 0;
+    for (const root of roots) {
+      const info = inspectQuestion(root);
+      if (info.kind === "unknown") {
+        unknown += 1;
+        continue;
+      }
+      if (!info.answered)
+        blanks.push({ root, info });
+    }
+    return { total: roots.length, blanks, unknown };
+  };
+  const fillBlankQuestions = (blanks, log) => {
+    let filled = 0;
+    for (const item of blanks) {
+      const root = item.root;
+      const info = item.info;
+      if (info.kind === "choice") {
+        const stem = (root.innerText || "").slice(0, 120);
+        const isMulti = /多选题|多项选择/.test(stem) || Boolean(root.querySelector('input[type="checkbox"], .check_answer_dx'));
+        const pool = info.rows.filter((row) => !isOptionChosen(row) && !row.matches('.disabled, [aria-disabled="true"], [class*="disabled"]'));
+        const need = isMulti ? Math.min(2, pool.length) : Math.min(1, pool.length);
+        for (let index = 0; index < need; index += 1) {
+          try {
+            if (typeof pool[index].scrollIntoView === "function")
+              pool[index].scrollIntoView({ block: "center" });
+          } catch (error) {
+          }
+          try {
+            pool[index].click();
+            pool[index].setAttribute("data-cx-picked", "1");
+            filled += 1;
+          } catch (error) {
+          }
+        }
+        continue;
+      }
+      if (info.kind === "text") {
+        if (!(richTextFilled(root))) {
+          const container = root.querySelector('.edui-body-container[contenteditable="true"], .ql-editor[contenteditable="true"], [contenteditable="true"]');
+          if (container) {
+            try {
+              container.focus();
+              container.innerHTML = "<p>" + BLANK_FILL_TEXT + "</p>";
+              container.dispatchEvent(new Event("input", { bubbles: true }));
+              filled += 1;
+            } catch (error) {
+            }
+          }
+        }
+        for (const field of info.fields) {
+          if (isFieldFilled(field))
+            continue;
+          try {
+            field.focus();
+            field.value = BLANK_FILL_TEXT;
+            field.dispatchEvent(new Event("input", { bubbles: true }));
+            field.dispatchEvent(new Event("change", { bubbles: true }));
+            field.blur();
+            filled += 1;
+          } catch (error) {
+          }
+        }
+      }
+    }
+    if (filled)
+      log("已随机补齐 " + filled + " 处空白", "warning");
+    return filled;
+  };
+  const ensurePaperComplete = async (documents, log, options = {}) => {
+    const readDocs = () => {
+      try {
+        return typeof documents === "function" ? documents() || [] : documents || [];
+      } catch (error) {
+        return [];
+      }
+    };
+    const rounds = Number.isFinite(options.rounds) ? options.rounds : 3;
+    const interval = Number.isFinite(options.interval) ? options.interval : 800;
+    const waitRounds = Number.isFinite(options.waitRounds) ? options.waitRounds : 0;
+    let lastLeft = 0;
+    let lastTotal = 0;
+    for (let attempt = 0; attempt <= waitRounds; attempt += 1) {
+      for (let round = 0; round < rounds; round += 1) {
+        const paper = scanPaper(readDocs());
+        if (!paper.total)
+          return { ok: true, reason: "no-question" };
+        if (!paper.blanks.length)
+          return { ok: true, reason: "complete", total: paper.total };
+        lastLeft = paper.blanks.length;
+        lastTotal = paper.total;
+        if (round === 0)
+          log("提交前检查：" + paper.blanks.length + "/" + paper.total + " 道题未作答，先补齐再提交", "warning");
+        fillBlankQuestions(paper.blanks, log);
+        await sleep(interval);
+      }
+      if (attempt < waitRounds) {
+        log("仍有 " + lastLeft + " 道题未能自动填写，本次不提交；请手动补完，脚本会在 " + (attempt + 1) + "/" + waitRounds + " 次检查后自动继续", "danger");
+        await sleep(15);
+      }
+    }
+    return { ok: false, reason: "incomplete", left: lastLeft, total: lastTotal };
+  };
+  const autoSubmitPaper = async (options) => {
+    const documents = options.documents;
+    const log = options.log || (() => {
+    });
+    const isDone = options.isDone || (() => true);
+    const tries = Number.isFinite(options.tries) ? options.tries : 10;
+    const interval = Number.isFinite(options.interval) ? options.interval : 1e3;
+    if (options.checkComplete !== false && !isDone()) {
+      const guard = await ensurePaperComplete(documents, log, {
+        interval,
+        waitRounds: Number.isFinite(options.waitRounds) ? options.waitRounds : 12
+      });
+      if (!guard.ok) {
+        log("试卷未写满，已跳过本次提交（宁可空着也不交半张卷）", "danger");
+        return false;
+      }
+    }
+    let submitClicks = 0;
+    for (let attempt = 0; attempt < tries; attempt++) {
+      if (isDone())
+        return true;
+      const docs = documents();
+      const confirmed = clickDialogConfirm(docs);
+      if (confirmed) {
+        log(`已点击弹窗「${confirmed}」`, "primary");
+        await sleep(interval);
+        continue;
+      }
+      if (submitClicks < 2) {
+        const submitted = clickControlInDocuments(docs, SUBMIT_TEXTS, 8);
+        if (submitted) {
+          submitClicks += 1;
+          log(`已点击「${submitted}」，等待提交结果`, "primary");
+          await sleep(interval * 1.5);
+          continue;
+        }
+      }
+      await sleep(interval);
+    }
+    return isDone();
+  };
   const isVisibleElement = (element) => {
     const style = window.getComputedStyle(element);
     return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0" && element.getClientRects().length > 0;
@@ -7540,6 +8808,15 @@
       await sleep(configStore.otherParams.params[0].value);
       if (clickNextStepButton()) {
         logStore.addLog("已经到最后一题，正在点击下一步", "success");
+        await sleep(1.5);
+        logStore.addLog("开始自动提交试卷", "primary");
+        const submitted = await autoSubmitPaper({
+          documents: () => collectSubmitDocuments(_unsafeWindow.document || document),
+          log: (message, type) => logStore.addLog(message, type),
+          isDone: () => /已提交|提交成功|交卷成功|查看成绩|考试已结束/.test((document.body && document.body.innerText) || ""),
+          tries: 12
+        });
+        logStore.addLog(submitted ? "试卷已提交" : "未检测到提交结果，请手动确认提交", submitted ? "success" : "warning");
         return;
       }
       _unsafeWindow.getTheNextQuestion(1);
@@ -7702,6 +8979,7 @@
     let retries = 0;
     let busy = false;
     let paused = false;
+    let submitTried = false;
     const schedule = () => {
       if (route !== location.href)
         reset();
@@ -7725,6 +9003,7 @@
       timer = void 0;
       route = location.href;
       busy = paused = false;
+      submitTried = false;
       processed.clear();
       store.clearQuestion();
       if (location.hash && !/^#\/webExamList\/do(homework|examination)(?:[/?&]|$)/i.test(location.hash)) {
@@ -7778,8 +9057,13 @@
       retries = 0;
       store.statusMessage = "";
       const parsed = visible2.find((q) => !processed.has(questionKey(q)));
-      if (!parsed)
+      if (!parsed) {
+        if (processed.size && !submitTried) {
+          submitTried = true;
+          void submitWholePaper();
+        }
         return;
+      }
       busy = true;
       const key = questionKey(parsed);
       const question = vue.reactive({ ...parsed, answerStatus: "searching" });
@@ -7808,13 +9092,31 @@
           question.answer = values;
           question.answerStatus = "success";
           if (!handler.fillQuestion({ ...live, answer: values })) {
-            addLog(`第${index}题未能完整匹配，请手动检查答案`, "warning");
-            return;
+            const retryValues = buildRandomAnswerValues(live, textFields(live.element).length);
+            const retryFilled = retryValues.length ? handler.fillQuestion({ ...live, answer: retryValues }) : false;
+            if (retryFilled) {
+              question.answer = retryValues;
+              question.answerStatus = "error";
+              addLog(`第${index}题答案无法完整匹配，已随机填写：${retryValues.join(" / ")}`, "warning");
+            } else {
+              addLog(`第${index}题未能完整匹配，请手动检查答案`, "warning");
+              return;
+            }
           }
-          addLog(`第${index}题搜索成功，来源 ${((_a = result.meta) == null ? void 0 : _a.source) || "免费题库"}${((_a = result.meta) == null ? void 0 : _a.engine) ? `（${_a.engine}）` : ""}`, "success");
+          if (question.answerStatus === "success")
+            addLog(`第${index}题搜索成功，来源 ${((_a = result.meta) == null ? void 0 : _a.source) || "免费题库"}${((_a = result.meta) == null ? void 0 : _a.engine) ? `（${_a.engine}）` : ""}`, "success");
         } else {
-          fail(((_b = result.error) == null ? void 0 : _b.message) || "未查询到答案");
-          addLog(`第${index}题搜索失败，<a class="log-action-link" href="#" data-log-action="show-answer-tab">点击查看原因</a>`, "danger");
+          const reason = ((_b = result.error) == null ? void 0 : _b.message) || "未查询到答案";
+          const fallbackValues = buildRandomAnswerValues(live, textFields(live.element).length);
+          const filled = fallbackValues.length ? handler.fillQuestion({ ...live, answer: fallbackValues }) : false;
+          if (filled) {
+            question.answer = fallbackValues;
+            question.answerStatus = "error";
+            addLog(`第${index}题三级兜底无答案，已随机填写：${fallbackValues.join(" / ")}`, "warning");
+          } else {
+            fail(reason);
+            addLog(`第${index}题搜索失败，<a class="log-action-link" href="#" data-log-action="show-answer-tab">点击查看原因</a>`, "danger");
+          }
         }
         if (config2.platformParams.zhs.parts[0].params[0].value) {
           await sleep(0.25);
@@ -7833,6 +9135,24 @@
           schedule();
         }
       }
+    };
+    const submitWholePaper = async () => {
+      if (session.signal.aborted)
+        return;
+      notify("全部题目已处理，正在检查卷面完整性", "primary");
+      await sleep(1);
+      const paperGuard = await ensurePaperComplete([document], addLog, { interval: 800, waitRounds: 12 });
+      if (!paperGuard.ok) {
+        notify("试卷未写满，本次不提交", "danger");
+        return;
+      }
+      const submitted = await autoSubmitPaper({
+        documents: () => collectSubmitDocuments(document),
+        log: addLog,
+        isDone: () => /提交成功|试卷已提交|交卷成功|考试已结束|查看成绩/.test((document.body && document.body.innerText) || ""),
+        tries: 12
+      });
+      notify(submitted ? "试卷已提交" : "未找到提交按钮或未检测到提交结果，请手动提交", submitted ? "success" : "warning");
     };
     const observer = new MutationObserver(schedule);
     observer.observe(document.body, {
@@ -8196,12 +9516,334 @@
     ];
     return mountNode;
   };
+  const startZhiboReplayDriver = () => {
+    const marker = "__cxLiveReplayDriverStarted";
+    if (window[marker])
+      return;
+    window[marker] = true;
+    const log = (message) => console.log(`[直播回放] ${message}`);
+    const isTopWindow = window.top === window.self;
+    const hashParams = readLiveHashParams();
+    const referrerReturn = /mooc1\.chaoxing\.com|mooc2-ans\.chaoxing\.com/i.test(document.referrer || "") ? document.referrer : "";
+    const returnUrl = isTopWindow ? hashParams.get("cxret") || readLiveReturnUrl() || referrerReturn : "";
+    let pendingChapter = hashParams.get("cxchap") || readLivePendingChapter();
+    if (!pendingChapter) {
+      const matched = /chapterId=(\d+)/.exec(returnUrl || "");
+      if (matched)
+        pendingChapter = `chapter:${matched[1]}`;
+    }
+    const pendingJobKey = hashParams.get("cxjob") || "";
+    log(`检测到超星直播/回放页面：${location.href}`);
+    if (isTopWindow)
+      log(returnUrl ? `播放结束后将自动返回章节页：${returnUrl}` : "没有记录返回地址，播放结束后只做标记");
+    else
+      log("当前为内嵌播放窗口，播放结束后只做标记，不跳转");
+    let badge = null;
+    let finished = false;
+    let loopTimer = null;
+    let lastTime = -1;
+    let stalledSince = 0;
+    let lastBucket = -1;
+    let lastClickAt = 0;
+    let manualLogged = false;
+    let nearEndSince = 0;
+    let startedAt = Date.now();
+    let wallPlayedMs = 0;
+    let lastTickAt = Date.now();
+    let settleLoggedAt = 0;
+    let hiddenWarned = false;
+    const LIVE_RATE = 1;
+    const LIVE_TARGET = 0.9;
+    const LIVE_MAX_MS = 4 * 60 * 60 * 1e3;
+    const fmtMinutes = (ms) => {
+      const total = Math.max(0, Math.round(ms / 6e4));
+      if (total < 60)
+        return total + " 分钟";
+      return Math.floor(total / 60) + " 小时 " + total % 60 + " 分钟";
+    };
+    const setStatus = (text) => {
+      try {
+        if (!badge) {
+          badge = document.createElement("div");
+          badge.style.cssText = "position:fixed;right:10px;bottom:10px;z-index:2147483647;padding:6px 10px;border-radius:6px;background:rgba(0,0,0,.74);color:#fff;font:12px/1.45 -apple-system,BlinkMacSystemFont,'PingFang SC',sans-serif;max-width:72vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer";
+          badge.title = "点击可立即标记完成并返回章节";
+          badge.addEventListener("click", () => {
+            finishAndReturn("已手动标记完成");
+          });
+          (document.body || document.documentElement).appendChild(badge);
+        }
+        badge.textContent = `直播回放：${text}`;
+      } catch (error) {
+      }
+    };
+    const notifyOpener = (jobKey, messageType = "cx-live-done") => {
+      try {
+        const opener = window.opener;
+        if (!opener || opener.closed)
+          return false;
+        opener.postMessage({
+          type: messageType,
+          jobKey,
+          chapterKey: pendingChapter,
+          url: location.href,
+          playedMs: wallPlayedMs
+        }, "*");
+        return true;
+      } catch (error) {
+        return false;
+      }
+    };
+    const finishAndReturn = (reason) => {
+      if (finished)
+        return;
+      finished = true;
+      const jobKey = getLiveJobKey(location.href);
+      markLiveJobDone(jobKey, pendingJobKey, pendingChapter);
+      const backUrl = appendLiveHash(returnUrl, { cxdone: jobKey, cxchap: pendingChapter });
+      log(`${reason}，已标记该直播任务点处理完毕`);
+      if (loopTimer)
+        clearInterval(loopTimer);
+      if (isTopWindow && notifyOpener(jobKey)) {
+        let left = 3;
+        setStatus(`${reason}，已通知课程页，${left} 秒后关闭本页`);
+        const closeTimer = setInterval(() => {
+          left -= 1;
+          if (left > 0) {
+            setStatus(`${reason}，已通知课程页，${left} 秒后关闭本页`);
+            return;
+          }
+          clearInterval(closeTimer);
+          log("正在关闭回放标签页，课程页已收到完成通知");
+          try {
+            window.close();
+          } catch (error) {
+          }
+          setTimeout(() => {
+            setStatus(`${reason}（可以关闭本页了）`);
+          }, 800);
+        }, 1e3);
+        return;
+      }
+      if (!returnUrl) {
+        setStatus(`${reason}（无返回地址，请手动回章节）`);
+        return;
+      }
+      let left = 8;
+      setStatus(`${reason}，${left} 秒后返回章节`);
+      const countdown = setInterval(() => {
+        left -= 1;
+        if (left <= 0) {
+          clearInterval(countdown);
+          log(`正在返回章节页：${backUrl.slice(0, 120)}`);
+          location.href = backUrl;
+          return;
+        }
+        setStatus(`${reason}，${left} 秒后返回章节`);
+      }, 1e3);
+    };
+    const bailOut = (reason) => {
+      if (finished)
+        return;
+      finished = true;
+      if (loopTimer)
+        clearInterval(loopTimer);
+      log(`${reason}，回放页可能要求从课程页点击进入`);
+      if (isTopWindow && notifyOpener(getLiveJobKey(location.href), "cx-live-abort")) {
+        setStatus(`${reason}，已通知课程页`);
+        return;
+      }
+      if (!returnUrl) {
+        setStatus("回放页无法播放");
+        return;
+      }
+      setStatus("回放页无法播放，6 秒后返回章节");
+      setTimeout(() => {
+        location.href = returnUrl;
+      }, 6e3);
+    };
+    const collectDocuments = () => {
+      const documents = [];
+      const visit = (currentDocument) => {
+        if (!currentDocument || documents.includes(currentDocument))
+          return;
+        documents.push(currentDocument);
+        try {
+          currentDocument.querySelectorAll("iframe").forEach((frame) => {
+            try {
+              visit(frame.contentDocument);
+            } catch (error) {
+            }
+          });
+        } catch (error) {
+        }
+      };
+      visit(document);
+      return documents;
+    };
+    const findMedia = () => {
+      for (const currentDocument of collectDocuments()) {
+        const elements = Array.from(currentDocument.querySelectorAll("video, audio"));
+        const found = elements.find((element) => element.isConnected && (element.currentSrc || element.src || element.readyState > 0));
+        if (found)
+          return found;
+      }
+      return null;
+    };
+    const clickStart = () => {
+      const startTexts = /^(播放|立即播放|开始播放|开始观看|进入回放|观看回放|查看回放|播放回放|继续播放|继续观看|立即观看|点击观看|开始学习)$/;
+      for (const currentDocument of collectDocuments()) {
+        const candidates = Array.from(currentDocument.querySelectorAll('a, button, [role="button"], .vjs-big-play-button, [class*="play-btn"], [class*="playBtn"], [class*="big-play"]'));
+        const target = candidates.find((element) => {
+          if (!element.isConnected || !element.getClientRects().length)
+            return false;
+          const view = element.ownerDocument.defaultView;
+          const style = view ? view.getComputedStyle(element) : null;
+          if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0"))
+            return false;
+          const text = (element.textContent || element.getAttribute("aria-label") || "").trim();
+          if (text && text.length <= 8 && startTexts.test(text))
+            return true;
+          const className = typeof element.className === "string" ? element.className : "";
+          return /big-play|play-btn|playBtn|vjs-big-play/i.test(className);
+        });
+        if (target) {
+          target.click();
+          return true;
+        }
+      }
+      return false;
+    };
+    const looksBroken = () => {
+      try {
+        const text = (document.body && document.body.innerText) || "";
+        return /无权观看|没有权限|请从课程|课程不存在|回放不存在|已失效|页面不存在|访问出错/i.test(text.slice(0, 3e3));
+      } catch (error) {
+        return false;
+      }
+    };
+    const tick = async () => {
+      if (finished)
+        return;
+      if (Date.now() - startedAt > LIVE_MAX_MS) {
+        bailOut("回放挂机超过4小时仍未达标");
+        return;
+      }
+      const media = findMedia();
+      if (!media) {
+        setStatus("正在查找播放器…");
+        if (Date.now() - lastClickAt > 8e3) {
+          lastClickAt = Date.now();
+          if (clickStart())
+            log("已点击播放入口，等待播放器加载");
+        }
+        const waited = Date.now() - startedAt;
+        if (waited > 45e3 && looksBroken()) {
+          bailOut("回放页提示无法观看");
+          return;
+        }
+        if (!manualLogged && waited > 90e3) {
+          manualLogged = true;
+          log("90 秒内没有找到可控制的播放器，请手动点击页面上的播放按钮");
+          setStatus("请手动点击播放");
+        }
+        return;
+      }
+      media.muted = true;
+      if (media.paused && !media.ended) {
+        try {
+          await media.play();
+        } catch (error) {
+          try {
+            media.click();
+          } catch (error2) {
+          }
+          const container = media.closest('[class*="player"], [id*="player"]') || media.parentElement;
+          if (container) {
+            try {
+              container.click();
+            } catch (error3) {
+            }
+          }
+          if (!manualLogged) {
+            manualLogged = true;
+            log("自动播放被浏览器拦截，请手动点一下播放按钮");
+            setStatus("请手动点击播放");
+          }
+        }
+      }
+      try {
+        if (Math.abs(media.playbackRate - LIVE_RATE) > 0.01)
+          media.playbackRate = LIVE_RATE;
+      } catch (error) {
+      }
+      const now = Date.now();
+      const delta = Math.min(now - lastTickAt, 5e3);
+      lastTickAt = now;
+      const isForeground = document.visibilityState !== "hidden";
+      if (isForeground && !media.paused && !media.ended)
+        wallPlayedMs += delta;
+      if (!isForeground && !hiddenWarned) {
+        hiddenWarned = true;
+        log("页面被切走或最小化，平台此时不计时，请保持本页在前台");
+        setStatus("已切走，计时暂停，请切回本页");
+      } else if (isForeground && hiddenWarned) {
+        hiddenWarned = false;
+        log("页面已回到前台，继续计时");
+      }
+      const duration = Number(media.duration);
+      if (Math.abs(media.currentTime - lastTime) > 0.5)
+        lastTime = media.currentTime;
+      if (!Number.isFinite(duration) || duration <= 0) {
+        setStatus("播放中 " + Math.round(media.currentTime) + " 秒（总时长未知）");
+        return;
+      }
+      const percent = Math.min(100, Math.max(0, Math.round(media.currentTime / duration * 100)));
+      const bucket = Math.floor(percent / 10) * 10;
+      if (bucket !== lastBucket) {
+        lastBucket = bucket;
+        log("播放中：" + percent + "%（已计时 " + fmtMinutes(wallPlayedMs) + "）");
+      }
+      const needMs = duration * 1e3 * LIVE_TARGET;
+      const doneByTime = wallPlayedMs >= needMs;
+      if (doneByTime && (media.ended || percent >= 99)) {
+        if (!nearEndSince)
+          nearEndSince = now;
+        if (now - nearEndSince > 5e3) {
+          finishAndReturn("观看时长达标（" + fmtMinutes(wallPlayedMs) + "）");
+          return;
+        }
+      } else {
+        nearEndSince = 0;
+      }
+      if (!doneByTime && (media.ended || percent >= 99)) {
+        try {
+          media.loop = true;
+          media.currentTime = Math.max(0, duration - Math.max(20, duration * 0.08));
+          await media.play();
+        } catch (error) {
+        }
+        if (!settleLoggedAt || now - settleLoggedAt > 12e4) {
+          settleLoggedAt = now;
+          log("画面已到结尾，但平台按观看时长记账，还差 " + fmtMinutes(needMs - wallPlayedMs) + "，继续播放");
+        }
+      }
+      setStatus("播放中 " + percent + "% · 已计时 " + fmtMinutes(wallPlayedMs) + " / 需 " + fmtMinutes(needMs));
+    };
+    loopTimer = setInterval(() => {
+      void tick();
+    }, 2e3);
+    void tick();
+  };
   const mountApp = () => {
     const app = vue.createApp(_sfc_main);
     app.use(pinia.createPinia());
     app.use(ElementPlus);
     app.mount(createShadowMountNode());
   };
+  if (/(^|\.)(zhibo\d*|live|zb\d*)\.chaoxing\.com$/i.test(location.hostname)) {
+    startZhiboReplayDriver();
+    return;
+  }
   if (isZhs) {
     if (document.readyState === "loading")
       document.addEventListener("DOMContentLoaded", mountApp, { once: true });
